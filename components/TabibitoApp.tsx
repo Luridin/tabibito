@@ -8,6 +8,8 @@ import {
   ArrowLeft,
   ArrowRight,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ImageOff,
   Maximize2,
   RefreshCw,
@@ -15,6 +17,7 @@ import {
 } from "lucide-react";
 import { APP_BASE_PATH } from "@/lib/constants";
 import { resolveJournalSelection } from "@/lib/selection";
+import { computeWorldLayout, getFolderStandPoint, type WorldPoint } from "@/lib/world-layout";
 import type {
   Country,
   CountryGalleryImage,
@@ -39,10 +42,7 @@ const COUNTRY_ARTWORK: Record<string, string> = {
   AE: "/pixel-journal/countries/uae.webp",
 };
 
-interface GridPoint {
-  x: number;
-  y: number;
-}
+type GridPoint = WorldPoint;
 
 interface DustPuff {
   id: number;
@@ -126,42 +126,6 @@ function prefetchCountryGallery(countryId: string, preloadImagesCount = 0) {
       preloadGalleryPhotos(content.images, 0, preloadImagesCount);
     }
   });
-}
-
-function getFolderPositions(countries: Country[]): Record<string, GridPoint> {
-  const presets: Record<number, GridPoint[]> = {
-    1: [{ x: 64, y: 54 }],
-    2: [
-      { x: 26, y: 54 },
-      { x: 74, y: 54 },
-    ],
-    3: [
-      { x: 22, y: 42 },
-      { x: 78, y: 44 },
-      { x: 56, y: 74 },
-    ],
-    4: [
-      { x: 22, y: 40 },
-      { x: 76, y: 40 },
-      { x: 25, y: 73 },
-      { x: 74, y: 73 },
-    ],
-  };
-
-  const coords = presets[countries.length];
-  const map: Record<string, GridPoint> = {};
-  countries.forEach((country, idx) => {
-    if (coords && coords[idx]) {
-      map[country.id] = coords[idx];
-    } else {
-      const angle = (idx / Math.max(1, countries.length)) * Math.PI * 2 - Math.PI / 2;
-      map[country.id] = {
-        x: Math.round(50 + Math.cos(angle) * 30),
-        y: Math.round(56 + Math.sin(angle) * 22),
-      };
-    }
-  });
-  return map;
 }
 
 function useCountryGallery(countryId: string) {
@@ -882,14 +846,14 @@ export default function TabibitoApp({
   initialSelection: JournalSelection;
 }) {
   const { countries, destinationsByCountry, totalCountries, totalDestinations } = journalData;
-  const folderPositions = useMemo(() => getFolderPositions(countries), [countries]);
+  const worldLayout = useMemo(() => computeWorldLayout(countries), [countries]);
+  const { worldWidthVw, isScrollable, startPoint, folderPositions } = worldLayout;
   const reducedMotion = useReducedMotion();
 
   const [selection, setSelection] = useState(initialSelection);
-  const [selectionReady, setSelectionReady] = useState(false);
   const [viewMode, setViewMode] = useState<"map" | "country">("map");
 
-  // Backpacker Rover state (continuous x/y driven directly on DOM via GPU translate3d!)
+  // Backpacker Rover state (continuous x/y & camera pan driven directly on DOM via GPU translate3d!)
   const [facing, setFacing] = useState<"right" | "left">("right");
   const [isWalking, setIsWalking] = useState(false);
   const [walkingToCountryId, setWalkingToCountryId] = useState<string | null>(null);
@@ -897,26 +861,155 @@ export default function TabibitoApp({
   const [routePath, setRoutePath] = useState<GridPoint[] | null>(null);
   const [dustPuffs, setDustPuffs] = useState<DustPuff[]>([]);
   const [clickPing, setClickPing] = useState<{ id: number; x: number; y: number } | null>(null);
+  const [canPanLeft, setCanPanLeft] = useState(false);
+  const [canPanRight, setCanPanRight] = useState(isScrollable);
 
-  const walkerPosRef = useRef<GridPoint>({ x: 50, y: 58 });
+  const walkerPosRef = useRef<GridPoint>(startPoint);
   const walkerElRef = useRef<HTMLDivElement>(null);
   const spriteWrapRef = useRef<HTMLDivElement>(null);
   const facingRef = useRef<"right" | "left">("right");
   const walkAnimRef = useRef<number | null>(null);
   const openTimeoutRef = useRef<number | null>(null);
   const dustCounterRef = useRef(0);
+
+  // Camera & parallax refs for auto-expanding horizontal trail (5+ countries)
   const gridRef = useRef<HTMLDivElement>(null);
+  const cameraTrackRef = useRef<HTMLDivElement>(null);
+  const sceneryBgRef = useRef<HTMLDivElement>(null);
+  const minimapViewportRef = useRef<HTMLSpanElement>(null);
+  const minimapWalkerRef = useRef<HTMLSpanElement>(null);
+  const cameraXRef = useRef(0);
+  const targetCameraXRef = useRef(0);
+  const cameraRafRef = useRef<number | null>(null);
+  const panEdgesRef = useRef({ left: false, right: isScrollable });
+  const dragStateRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startX: number;
+    startCamX: number;
+    dragged: boolean;
+  } | null>(null);
+  const suppressNextClickRef = useRef(false);
 
   const { countryId, destinationKey } = selection;
 
-  // Apply walker's GPU translate3d position directly without triggering layout or React re-render
+  const getCameraBounds = useCallback(() => {
+    const viewportW = gridRef.current?.clientWidth ?? (typeof window !== "undefined" ? window.innerWidth : 1200);
+    const trackW = cameraTrackRef.current?.clientWidth ?? viewportW * (worldWidthVw / 100);
+    const maxCam = Math.max(0, trackW - viewportW);
+    return { viewportW, trackW, maxCam };
+  }, [worldWidthVw]);
+
+  // Apply GPU camera transform, subtle scenery parallax, and minimap viewport indicator
+  const applyCameraTransform = useCallback(
+    (camX: number) => {
+      const { viewportW, trackW, maxCam } = getCameraBounds();
+      const clamped = Math.max(0, Math.min(maxCam, camX));
+      cameraXRef.current = clamped;
+
+      if (cameraTrackRef.current) {
+        cameraTrackRef.current.style.transform = `translate3d(${-clamped}px, 0, 0)`;
+      }
+
+      if (sceneryBgRef.current) {
+        if (isScrollable && maxCam > 0) {
+          const progress = clamped / maxCam;
+          const parallaxShift = progress * viewportW * 0.16;
+          sceneryBgRef.current.style.transform = `translate3d(${-parallaxShift}px, 0, 0)`;
+        } else {
+          sceneryBgRef.current.style.transform = "translate3d(0, 0, 0)";
+        }
+      }
+
+      if (minimapViewportRef.current && trackW > 0) {
+        const leftPct = (clamped / trackW) * 100;
+        const widthPct = Math.min(100, (viewportW / trackW) * 100);
+        minimapViewportRef.current.style.left = `${leftPct}%`;
+        minimapViewportRef.current.style.width = `${widthPct}%`;
+      }
+
+      const nextLeft = clamped > 6;
+      const nextRight = clamped < maxCam - 6;
+      if (panEdgesRef.current.left !== nextLeft) {
+        panEdgesRef.current.left = nextLeft;
+        setCanPanLeft(nextLeft);
+      }
+      if (panEdgesRef.current.right !== nextRight) {
+        panEdgesRef.current.right = nextRight;
+        setCanPanRight(nextRight);
+      }
+    },
+    [getCameraBounds, isScrollable]
+  );
+
+  // Smooth exponential camera damping loop (zero React re-renders during panning)
+  const startCameraLoop = useCallback(() => {
+    if (cameraRafRef.current !== null) return;
+    let lastTime = 0;
+
+    const tick = (now: number) => {
+      const dt = lastTime ? Math.min(0.05, (now - lastTime) / 1000) : 0.016;
+      lastTime = now;
+
+      const { maxCam } = getCameraBounds();
+      const target = Math.max(0, Math.min(maxCam, targetCameraXRef.current));
+      targetCameraXRef.current = target;
+      const current = cameraXRef.current;
+      const diff = target - current;
+
+      if (reducedMotion || Math.abs(diff) < 0.4) {
+        applyCameraTransform(target);
+        cameraRafRef.current = null;
+        return;
+      }
+
+      const alpha = 1 - Math.exp(-dt * 10);
+      applyCameraTransform(current + diff * alpha);
+      cameraRafRef.current = requestAnimationFrame(tick);
+    };
+
+    cameraRafRef.current = requestAnimationFrame(tick);
+  }, [applyCameraTransform, getCameraBounds, reducedMotion]);
+
+  const panCameraTo = useCallback(
+    (nextCamX: number, instant = false) => {
+      const { maxCam } = getCameraBounds();
+      const clamped = Math.max(0, Math.min(maxCam, nextCamX));
+      targetCameraXRef.current = clamped;
+      if (instant || reducedMotion) {
+        if (cameraRafRef.current !== null) {
+          cancelAnimationFrame(cameraRafRef.current);
+          cameraRafRef.current = null;
+        }
+        applyCameraTransform(clamped);
+      } else {
+        startCameraLoop();
+      }
+    },
+    [applyCameraTransform, getCameraBounds, reducedMotion, startCameraLoop]
+  );
+
+  const centerCameraOnPoint = useCallback(
+    (pt: GridPoint, instant = false) => {
+      if (!isScrollable) return;
+      const { viewportW, trackW } = getCameraBounds();
+      const walkerPxX = (pt.x / 100) * trackW;
+      panCameraTo(walkerPxX - viewportW * 0.5, instant);
+    },
+    [getCameraBounds, isScrollable, panCameraTo]
+  );
+
+  // Apply walker's GPU translate3d position directly inside the world track
   const applyWalkerTransform = useCallback((pt: GridPoint) => {
     const walkerEl = walkerElRef.current;
-    const gridEl = gridRef.current;
-    if (!walkerEl || !gridEl) return;
-    const pxX = (pt.x / 100) * gridEl.clientWidth;
-    const pxY = (pt.y / 100) * gridEl.clientHeight;
+    const trackEl = cameraTrackRef.current;
+    if (!walkerEl || !trackEl) return;
+    const pxX = (pt.x / 100) * trackEl.clientWidth;
+    const pxY = (pt.y / 100) * trackEl.clientHeight;
     walkerEl.style.transform = `translate3d(${pxX}px, ${pxY}px, 0) translate(-50%, -80%)`;
+    if (minimapWalkerRef.current) {
+      minimapWalkerRef.current.style.left = `${pt.x}%`;
+    }
   }, []);
 
   // Preload walking GIF upfront so there's zero frame-blink on the very first walk
@@ -926,14 +1019,42 @@ export default function TabibitoApp({
     preloadWalk.src = `${APP_BASE_PATH}/pixel-journal/backpacker-walk.gif`;
   }, []);
 
-  // Keep walker pixel position synced on map mount and viewport resize
+  // Keep walker pixel position and camera bounds synced on map mount and viewport resize
   useLayoutEffect(() => {
     if (viewMode !== "map") return;
     applyWalkerTransform(walkerPosRef.current);
-    const onResize = () => applyWalkerTransform(walkerPosRef.current);
+    applyCameraTransform(cameraXRef.current);
+    const onResize = () => {
+      applyWalkerTransform(walkerPosRef.current);
+      applyCameraTransform(cameraXRef.current);
+    };
     window.addEventListener("resize", onResize, { passive: true });
     return () => window.removeEventListener("resize", onResize);
-  }, [viewMode, applyWalkerTransform]);
+  }, [viewMode, applyWalkerTransform, applyCameraTransform]);
+
+  // Reset parallax cleanly when viewing a country deck
+  useEffect(() => {
+    if (viewMode === "country" && sceneryBgRef.current) {
+      sceneryBgRef.current.style.transform = "translate3d(0, 0, 0)";
+    }
+  }, [viewMode]);
+
+  // Smooth horizontal wheel/trackpad panning on the world map when 5+ countries exist
+  useEffect(() => {
+    if (viewMode !== "map" || !isScrollable) return;
+    const el = gridRef.current;
+    if (!el) return;
+
+    const onWheel = (event: WheelEvent) => {
+      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      if (Math.abs(delta) < 1) return;
+      event.preventDefault();
+      panCameraTo(targetCameraXRef.current + delta * 1.15);
+    };
+
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [viewMode, isScrollable, panCameraTo]);
 
   useEffect(() => {
     let restoreFrame = 0;
@@ -949,17 +1070,13 @@ export default function TabibitoApp({
         setViewMode("country");
         const pos = folderPositions[resolved.countryId];
         if (pos) {
-          const standPos = {
-            x: Math.max(10, Math.min(90, pos.x - 7)),
-            y: Math.min(84, pos.y + 9),
-          };
+          const standPos = getFolderStandPoint(pos, worldWidthVw);
           walkerPosRef.current = standPos;
           setArrivedCountryId(resolved.countryId);
         }
       } else {
         setViewMode("map");
       }
-      setSelectionReady(true);
     };
     const scheduleRestore = () => {
       cancelAnimationFrame(restoreFrame);
@@ -973,7 +1090,7 @@ export default function TabibitoApp({
       window.removeEventListener("popstate", scheduleRestore);
       window.removeEventListener("pageshow", scheduleRestore);
     };
-  }, [journalData, folderPositions]);
+  }, [journalData, folderPositions, worldWidthVw]);
 
   useEffect(() => {
     if (viewMode !== "country") return;
@@ -990,6 +1107,7 @@ export default function TabibitoApp({
   useEffect(() => {
     return () => {
       if (walkAnimRef.current !== null) cancelAnimationFrame(walkAnimRef.current);
+      if (cameraRafRef.current !== null) cancelAnimationFrame(cameraRafRef.current);
       if (openTimeoutRef.current !== null) window.clearTimeout(openTimeoutRef.current);
     };
   }, []);
@@ -1042,16 +1160,19 @@ export default function TabibitoApp({
       const start = walkerPosRef.current;
       const dx = target.x - start.x;
       const dy = target.y - start.y;
-      const dist = Math.hypot(dx, dy);
+      // Measure real screen-space distance so walk speed stays identical regardless of world width
+      const screenDx = (dx / 100) * worldWidthVw;
+      const screenDist = Math.hypot(screenDx, dy);
 
-      if (dist < 2.2 || reducedMotion) {
-        if (Math.abs(dx) > 0.5) {
+      if (screenDist < 2.2 || reducedMotion) {
+        if (Math.abs(dx) > 0.2) {
           const dir = dx >= 0 ? "right" : "left";
           facingRef.current = dir;
           setFacing(dir);
         }
         walkerPosRef.current = target;
         applyWalkerTransform(target);
+        centerCameraOnPoint(target, reducedMotion ?? false);
         setIsWalking(false);
         setWalkingToCountryId(null);
         setRoutePath(null);
@@ -1062,24 +1183,23 @@ export default function TabibitoApp({
 
       const elbow: GridPoint = { x: target.x, y: start.y };
       const waypoints =
-        Math.abs(dx) > 4 && Math.abs(dy) > 4 ? [start, elbow, target] : [start, target];
+        Math.abs(screenDx) > 4 && Math.abs(dy) > 4 ? [start, elbow, target] : [start, target];
       setRoutePath(waypoints);
       setWalkingToCountryId(targetCountryId);
       setArrivedCountryId(null);
       setIsWalking(true);
 
       const segLengths: number[] = [];
-      let totalLen = 0;
+      let totalScreenLen = 0;
       for (let i = 0; i < waypoints.length - 1; i++) {
-        const len = Math.hypot(
-          waypoints[i + 1].x - waypoints[i].x,
-          waypoints[i + 1].y - waypoints[i].y
-        );
+        const sdx = ((waypoints[i + 1].x - waypoints[i].x) / 100) * worldWidthVw;
+        const sdy = waypoints[i + 1].y - waypoints[i].y;
+        const len = Math.hypot(sdx, sdy);
         segLengths.push(len);
-        totalLen += len;
+        totalScreenLen += len;
       }
 
-      const durationMs = Math.max(820, Math.min(2000, totalLen * 32));
+      const durationMs = Math.max(820, Math.min(2600, totalScreenLen * 30));
       const t0 = performance.now();
       let lastDustTime = 0;
 
@@ -1087,7 +1207,7 @@ export default function TabibitoApp({
         const elapsed = now - t0;
         const t = Math.min(1, elapsed / durationMs);
         const eased = t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
-        const targetDist = eased * totalLen;
+        const targetDist = eased * totalScreenLen;
 
         let accum = 0;
         let currentPos = target;
@@ -1108,7 +1228,7 @@ export default function TabibitoApp({
           accum += segLen;
         }
 
-        if (Math.abs(segDx) > 0.2) {
+        if (Math.abs(segDx) > 0.05) {
           const nextDir = segDx >= 0 ? "right" : "left";
           if (facingRef.current !== nextDir) {
             facingRef.current = nextDir;
@@ -1118,6 +1238,8 @@ export default function TabibitoApp({
 
         walkerPosRef.current = currentPos;
         applyWalkerTransform(currentPos);
+        // Smooth camera follow tracks the chibi along the trail!
+        centerCameraOnPoint(currentPos);
 
         if (now - lastDustTime > 200 && t < 0.92) {
           lastDustTime = now;
@@ -1144,7 +1266,7 @@ export default function TabibitoApp({
 
       walkAnimRef.current = requestAnimationFrame(step);
     },
-    [applyWalkerTransform, reducedMotion]
+    [applyWalkerTransform, centerCameraOnPoint, reducedMotion, worldWidthVw]
   );
 
   const handleFolderClick = useCallback(
@@ -1153,8 +1275,7 @@ export default function TabibitoApp({
       prefetchCountryGallery(country.id, 6);
 
       const folderPt = folderPositions[country.id] ?? { x: 50, y: 54 };
-      const standX = folderPt.x > 50 ? Math.max(12, folderPt.x - 10) : Math.min(88, folderPt.x + 10);
-      const standY = Math.min(84, folderPt.y + 8);
+      const standPt = getFolderStandPoint(folderPt, worldWidthVw);
       const countryCities = [...(journalData.destinationsByCountry[country.id] ?? [])].sort(
         (left, right) =>
           left.destination.name.localeCompare(right.destination.name, "en", {
@@ -1169,7 +1290,7 @@ export default function TabibitoApp({
         sort: "alphabetical",
       });
 
-      walkToPoint({ x: standX, y: standY }, country.id, () => {
+      walkToPoint(standPt, country.id, () => {
         changeSelection(nextSel);
         openTimeoutRef.current = window.setTimeout(() => {
           window.scrollTo({ top: 0, behavior: "auto" });
@@ -1177,16 +1298,61 @@ export default function TabibitoApp({
         }, reducedMotion ? 0 : 220);
       });
     },
-    [changeSelection, folderPositions, journalData, reducedMotion, walkToPoint]
+    [changeSelection, folderPositions, journalData, reducedMotion, walkToPoint, worldWidthVw]
   );
+
+  const handleWorldPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (viewMode !== "map" || !isScrollable || event.button !== 0) return;
+    if ((event.target as HTMLElement).closest(".rover-folder, .hud-bar, .world-minimap, .world-pan-btn")) {
+      return;
+    }
+    dragStateRef.current = {
+      active: true,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startCamX: targetCameraXRef.current,
+      dragged: false,
+    };
+  };
+
+  const handleWorldPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragStateRef.current;
+    if (!drag || !drag.active || drag.pointerId !== event.pointerId) return;
+    const dx = event.clientX - drag.startX;
+    if (Math.abs(dx) > 8) {
+      drag.dragged = true;
+    }
+    if (drag.dragged) {
+      panCameraTo(drag.startCamX - dx);
+    }
+  };
+
+  const handleWorldPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragStateRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (drag.dragged) {
+      suppressNextClickRef.current = true;
+    }
+    dragStateRef.current = null;
+  };
 
   const handleGridBackgroundClick = (event: React.MouseEvent<HTMLDivElement>) => {
     if (viewMode !== "map") return;
-    if ((event.target as HTMLElement).closest(".rover-folder, .hud-bar")) return;
-    const rect = gridRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const x = Math.max(8, Math.min(92, ((event.clientX - rect.left) / rect.width) * 100));
-    const y = Math.max(24, Math.min(86, ((event.clientY - rect.top) / rect.height) * 100));
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      return;
+    }
+    if ((event.target as HTMLElement).closest(".rover-folder, .hud-bar, .world-minimap, .world-pan-btn")) {
+      return;
+    }
+    const trackRect = cameraTrackRef.current?.getBoundingClientRect();
+    if (!trackRect || trackRect.width <= 0) return;
+    const minEdgeX = (5 / Math.max(100, worldWidthVw)) * 100;
+    const x = Math.max(
+      minEdgeX,
+      Math.min(100 - minEdgeX, ((event.clientX - trackRect.left) / trackRect.width) * 100)
+    );
+    const y = Math.max(24, Math.min(86, ((event.clientY - trackRect.top) / trackRect.height) * 100));
     const pingId = ++dustCounterRef.current;
     setClickPing({ id: pingId, x, y });
     window.setTimeout(() => {
@@ -1214,6 +1380,15 @@ export default function TabibitoApp({
       }));
   }, [activeCountry, destinationsByCountry]);
 
+  const trailPoints = useMemo(() => {
+    if (!isScrollable) return "";
+    return countries
+      .map((c) => folderPositions[c.id])
+      .filter((pt): pt is GridPoint => Boolean(pt))
+      .map((pt) => `${pt.x},${pt.y}`)
+      .join(" ");
+  }, [countries, folderPositions, isScrollable]);
+
   function handleBackToMap() {
     window.scrollTo({ top: 0, behavior: "auto" });
     const url = new URL(window.location.href);
@@ -1226,32 +1401,39 @@ export default function TabibitoApp({
     ? `WALKING TO ${walkingTargetCountry.name.toUpperCase()}…`
     : isWalking
       ? "WANDERING THE MAP…"
-      : "CLICK A COUNTRY FOLDER TO TRAVEL";
+      : isScrollable
+        ? "SCROLL OR DRAG TRAIL · CLICK A FOLDER"
+        : "CLICK A COUNTRY FOLDER TO TRAVEL";
 
   return (
     <div className="rover-app">
-      {/* Shared Fixed Colorful Pixel Scenery Background (Compressed WebP) */}
+      {/* Shared Fixed Colorful Pixel Scenery Background (with subtle horizontal parallax for 5+ countries) */}
       <div className="scenery-backdrop" aria-hidden="true">
-        <Image
-          src={`${APP_BASE_PATH}/pixel-journal/world-bg.webp`}
-          alt=""
-          fill
-          sizes="100vw"
-          priority
-          className="scenery-bg-img"
-        />
+        <div
+          ref={sceneryBgRef}
+          className={`scenery-bg-layer${isScrollable && viewMode === "map" ? " is-parallax" : ""}`}
+        >
+          <Image
+            src={`${APP_BASE_PATH}/pixel-journal/world-bg.webp`}
+            alt=""
+            fill
+            sizes={isScrollable ? "118vw" : "100vw"}
+            priority
+            className="scenery-bg-img"
+          />
+        </div>
         <div
           className={`scenery-vignette${viewMode === "country" ? " is-gallery-mode" : ""}`}
         />
       </div>
 
-      {/* Top Warm HUD Bar */}
+      {/* Floating Top HUD (Transparent — Logo left, Travel Stats pill right) */}
       <header className="hud-bar">
         <div className="hud-left">
           <a
-            className="wordmark"
+            className="site-logo-btn"
             href={`${APP_BASE_PATH}/`}
-            aria-label="Tabibito home"
+            aria-label="Tabibito — Home"
             onClick={(event) => {
               if (viewMode === "country") {
                 event.preventDefault();
@@ -1259,8 +1441,24 @@ export default function TabibitoApp({
               }
             }}
           >
-            tabibito
-            <span className="wordmark-dot" />
+            <span className="site-logo-icon">
+              <Image
+                src={`${APP_BASE_PATH}/pixel-journal/tabibito-head-logo.svg`}
+                alt="Tabibito"
+                width={48}
+                height={48}
+                priority
+                unoptimized
+                className="site-logo-svg"
+              />
+            </span>
+            <span className="site-logo-tooltip" role="tooltip">
+              <strong className="site-logo-tooltip-title">Tabibito:</strong>
+              <span className="site-logo-tooltip-body">
+                Welcome to my travelogue. Tabibito stands for traveller in Japanese — I have been
+                backpacking since 2017 and these are all my memories.
+              </span>
+            </span>
           </a>
         </div>
 
@@ -1281,145 +1479,242 @@ export default function TabibitoApp({
         </div>
       </header>
 
-      <AnimatePresence mode="wait">
+      <AnimatePresence initial={false} mode="wait">
         {viewMode === "map" ? (
           <motion.main
             key="world-map"
             ref={gridRef}
-            className="rover-world"
+            className={`rover-world${isScrollable ? " is-scrollable" : ""}`}
+            onPointerDown={handleWorldPointerDown}
+            onPointerMove={handleWorldPointerMove}
+            onPointerUp={handleWorldPointerUp}
+            onPointerCancel={handleWorldPointerUp}
             onClick={handleGridBackgroundClick}
             aria-label="Interactive travel map with country folders"
-            initial={reducedMotion ? false : { opacity: 0 }}
+            initial={false}
             animate={{ opacity: 1 }}
             exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.98 }}
             transition={{ duration: reducedMotion ? 0 : 0.25 }}
           >
-            {routePath && routePath.length >= 2 && (
-              <svg
-                className="rover-route-svg"
-                viewBox="0 0 100 100"
-                preserveAspectRatio="none"
-                aria-hidden="true"
-              >
-                <polyline
-                  className="rover-route-line"
-                  points={routePath.map((pt) => `${pt.x},${pt.y}`).join(" ")}
-                />
-              </svg>
-            )}
-
-            {clickPing && (
-              <span
-                key={clickPing.id}
-                className="grid-ping"
-                style={{ left: `${clickPing.x}%`, top: `${clickPing.y}%` }}
-                aria-hidden="true"
-              />
-            )}
-
-            {dustPuffs.map((puff) => (
-              <span
-                key={puff.id}
-                className="walker-dust"
-                style={{ left: `${puff.x}%`, top: `${puff.y}%` }}
-                aria-hidden="true"
-              />
-            ))}
-
-            {countries.map((country) => {
-              const pt = folderPositions[country.id] ?? { x: 50, y: 54 };
-              const count = destinationsByCountry[country.id]?.length ?? 0;
-              const artPath = COUNTRY_ARTWORK[country.id];
-              const isTarget = walkingToCountryId === country.id;
-              const isArrived = arrivedCountryId === country.id;
-
-              return (
-                <button
-                  key={country.id}
-                  type="button"
-                  className={`rover-folder${isTarget ? " is-target" : ""}${isArrived ? " is-arrived" : ""}`}
-                  style={{ left: `${pt.x}%`, top: `${pt.y}%` }}
-                  disabled={!selectionReady}
-                  onPointerEnter={() => prefetchCountryGallery(country.id, 3)}
-                  onFocus={() => prefetchCountryGallery(country.id, 3)}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    handleFolderClick(country);
-                  }}
-                  aria-label={`Walk to ${country.name} folder (${count} places)`}
-                >
-                  <span className="folder-reticle" aria-hidden="true">
-                    <i className="ret-tl" />
-                    <i className="ret-tr" />
-                    <i className="ret-bl" />
-                    <i className="ret-br" />
-                  </span>
-
-                  <span className="folder-3d" aria-hidden="true">
-                    <span className="folder-back">
-                      <span className="folder-tab">
-                        <span>{country.flag}</span>
-                        <span>{country.id}</span>
-                      </span>
-                    </span>
-
-                    <span className="folder-postcard">
-                      {artPath ? (
-                        <Image
-                          src={`${APP_BASE_PATH}${artPath}`}
-                          alt=""
-                          fill
-                          sizes="180px"
-                          decoding="async"
-                          className="folder-postcard-img"
-                        />
-                      ) : (
-                        <span className="folder-postcard-fallback">{country.flag}</span>
-                      )}
-                    </span>
-
-                    <span className="folder-front">
-                      <span className="folder-front-stripes" />
-                      <span className="folder-front-count">
-                        {count} {count === 1 ? "CITY" : "CITIES"}
-                      </span>
-                    </span>
-                  </span>
-
-                  <span className="folder-label">
-                    <strong>{country.name}</strong>
-                    <span>{count} places</span>
-                  </span>
-                </button>
-              );
-            })}
-
+            {/* Horizontally Pannable World Track */}
             <div
-              ref={walkerElRef}
-              className={`walker-entity${isWalking ? " is-walking" : ""}${arrivedCountryId && !isWalking ? " is-arrived" : ""}`}
-              aria-hidden="true"
+              ref={(el) => {
+                cameraTrackRef.current = el;
+                if (el) {
+                  applyCameraTransform(cameraXRef.current);
+                  applyWalkerTransform(walkerPosRef.current);
+                }
+              }}
+              className="world-camera-track"
+              style={{ width: `${worldWidthVw}vw` }}
             >
-              <span className="walker-shadow" />
-              <div
-                ref={spriteWrapRef}
-                className={`walker-sprite-wrap${facing === "left" ? " is-flipped" : ""}`}
-              >
-                <Image
-                  src={`${APP_BASE_PATH}/pixel-journal/${isWalking ? "backpacker-walk.gif" : "backpacker-idle.gif"}`}
-                  alt=""
-                  width={111}
-                  height={188}
-                  unoptimized
-                  priority
-                  className="walker-gif"
+              {/* Faint permanent trail connecting folders when 5+ countries */}
+              {isScrollable && trailPoints && (
+                <svg
+                  className="world-trail-svg"
+                  viewBox="0 0 100 100"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                >
+                  <polyline className="world-trail-line" points={trailPoints} />
+                </svg>
+              )}
+
+              {routePath && routePath.length >= 2 && (
+                <svg
+                  className="rover-route-svg"
+                  viewBox="0 0 100 100"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                >
+                  <polyline
+                    className="rover-route-line"
+                    points={routePath.map((pt) => `${pt.x},${pt.y}`).join(" ")}
+                  />
+                </svg>
+              )}
+
+              {clickPing && (
+                <span
+                  key={clickPing.id}
+                  className="grid-ping"
+                  style={{ left: `${clickPing.x}%`, top: `${clickPing.y}%` }}
+                  aria-hidden="true"
                 />
+              )}
+
+              {dustPuffs.map((puff) => (
+                <span
+                  key={puff.id}
+                  className="walker-dust"
+                  style={{ left: `${puff.x}%`, top: `${puff.y}%` }}
+                  aria-hidden="true"
+                />
+              ))}
+
+              {countries.map((country) => {
+                const pt = folderPositions[country.id] ?? { x: 50, y: 54 };
+                const count = destinationsByCountry[country.id]?.length ?? 0;
+                const artPath = COUNTRY_ARTWORK[country.id];
+                const isTarget = walkingToCountryId === country.id;
+                const isArrived = arrivedCountryId === country.id;
+
+                return (
+                  <button
+                    key={country.id}
+                    type="button"
+                    className={`rover-folder${isTarget ? " is-target" : ""}${isArrived ? " is-arrived" : ""}`}
+                    style={{ left: `${pt.x}%`, top: `${pt.y}%` }}
+                    onPointerEnter={() => prefetchCountryGallery(country.id, 3)}
+                    onFocus={() => prefetchCountryGallery(country.id, 3)}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      handleFolderClick(country);
+                    }}
+                    aria-label={`Walk to ${country.name} folder (${count} places)`}
+                  >
+                    <span className="folder-reticle" aria-hidden="true">
+                      <i className="ret-tl" />
+                      <i className="ret-tr" />
+                      <i className="ret-bl" />
+                      <i className="ret-br" />
+                    </span>
+
+                    <span className="folder-3d" aria-hidden="true">
+                      <span className="folder-back">
+                        <span className="folder-tab">
+                          <span>{country.flag}</span>
+                          <span>{country.id}</span>
+                        </span>
+                      </span>
+
+                      <span className="folder-postcard">
+                        {artPath ? (
+                          <Image
+                            src={`${APP_BASE_PATH}${artPath}`}
+                            alt=""
+                            fill
+                            sizes="180px"
+                            decoding="async"
+                            className="folder-postcard-img"
+                          />
+                        ) : (
+                          <span className="folder-postcard-fallback">{country.flag}</span>
+                        )}
+                      </span>
+
+                      <span className="folder-front">
+                        <span className="folder-front-stripes" />
+                        <span className="folder-front-count">
+                          {count} {count === 1 ? "CITY" : "CITIES"}
+                        </span>
+                      </span>
+                    </span>
+
+                    <span className="folder-label">
+                      <strong>{country.name}</strong>
+                      <span>{count} places</span>
+                    </span>
+                  </button>
+                );
+              })}
+
+              <div
+                ref={(el) => {
+                  walkerElRef.current = el;
+                  if (el) {
+                    applyWalkerTransform(walkerPosRef.current);
+                  }
+                }}
+                className={`walker-entity${isWalking ? " is-walking" : ""}${arrivedCountryId && !isWalking ? " is-arrived" : ""}`}
+                aria-hidden="true"
+              >
+                <span className="walker-shadow" />
+                <div
+                  ref={spriteWrapRef}
+                  className={`walker-sprite-wrap${facing === "left" ? " is-flipped" : ""}`}
+                >
+                  <Image
+                    src={`${APP_BASE_PATH}/pixel-journal/${isWalking ? "backpacker-walk.gif" : "backpacker-idle.gif"}`}
+                    alt=""
+                    width={111}
+                    height={188}
+                    unoptimized
+                    priority
+                    className="walker-gif"
+                  />
+                </div>
+                <span className="walker-tag">YOU</span>
               </div>
-              <span className="walker-tag">YOU</span>
             </div>
 
-            <div className="bottom-status-pill" aria-live="polite">
-              <span className={`hud-led${isWalking ? " is-moving" : ""}`} />
-              <span className="hud-status-text">{hudStatus}</span>
+            {/* Subtle Left / Right Pan Controls (Only shown when 5+ countries expand the trail) */}
+            {isScrollable && (
+              <>
+                <button
+                  type="button"
+                  className={`world-pan-btn world-pan-left${canPanLeft ? " is-visible" : ""}`}
+                  disabled={!canPanLeft}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    const { viewportW } = getCameraBounds();
+                    panCameraTo(targetCameraXRef.current - viewportW * 0.55);
+                  }}
+                  aria-label="Pan trail left"
+                >
+                  <ChevronLeft size={20} />
+                </button>
+                <button
+                  type="button"
+                  className={`world-pan-btn world-pan-right${canPanRight ? " is-visible" : ""}`}
+                  disabled={!canPanRight}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    const { viewportW } = getCameraBounds();
+                    panCameraTo(targetCameraXRef.current + viewportW * 0.55);
+                  }}
+                  aria-label="Pan trail right"
+                >
+                  <ChevronRight size={20} />
+                </button>
+              </>
+            )}
+
+            {/* Bottom Controls: Compact Minimap (only when 5+ countries) + Status Pill */}
+            <div className="bottom-hud-stack">
+              {isScrollable && (
+                <div className="world-minimap" role="navigation" aria-label="Trail minimap">
+                  <div className="minimap-track">
+                    <span ref={minimapViewportRef} className="minimap-viewport" aria-hidden="true" />
+                    <span ref={minimapWalkerRef} className="minimap-walker-dot" aria-hidden="true" />
+                    {countries.map((country) => {
+                      const pt = folderPositions[country.id];
+                      if (!pt) return null;
+                      return (
+                        <button
+                          key={country.id}
+                          type="button"
+                          className={`minimap-pin${walkingToCountryId === country.id || arrivedCountryId === country.id ? " is-active" : ""}`}
+                          style={{ left: `${pt.x}%` }}
+                          title={country.name}
+                          aria-label={`Travel to ${country.name}`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            handleFolderClick(country);
+                          }}
+                        >
+                          <span aria-hidden="true">{country.flag}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="bottom-status-pill" aria-live="polite">
+                <span className={`hud-led${isWalking ? " is-moving" : ""}`} />
+                <span className="hud-status-text">{hudStatus}</span>
+              </div>
             </div>
           </motion.main>
         ) : (

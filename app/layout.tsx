@@ -1,7 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import localFont from "next/font/local";
 import { JetBrains_Mono, Silkscreen, Space_Grotesk } from "next/font/google";
-import { SITE_META } from "@/lib/constants";
+import { APP_BASE_PATH, SITE_META } from "@/lib/constants";
 import "./globals.css";
 
 const nukuNuku = localFont({
@@ -34,6 +34,11 @@ const mono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: SITE_META.title,
   description: SITE_META.description,
+  icons: {
+    icon: [
+      { url: `${APP_BASE_PATH}/pixel-journal/tabibito-head-logo.svg`, type: "image/svg+xml" },
+    ],
+  },
 };
 
 export const viewport: Viewport = {
