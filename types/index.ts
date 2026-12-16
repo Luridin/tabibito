@@ -4,6 +4,18 @@ export interface GalleryImage {
     caption: string;
 }
 
+export interface CountryGalleryImage extends GalleryImage {
+    destinationKey: string;
+    destinationId: string;
+    destinationName: string;
+}
+
+export interface CountryGalleryResponse {
+    images: CountryGalleryImage[];
+    configured: boolean;
+    missing?: string[];
+}
+
 export interface DestinationOption {
     key: string;
     countryId: string;

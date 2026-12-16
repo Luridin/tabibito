@@ -1,66 +1,196 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Image, { getImageProps } from "next/image";
 import AnimatedCount from "@/components/AnimatedCount";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
-import { ArrowLeft, ArrowRight, ChevronDown, ImageOff, MapPin, RefreshCw } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  ChevronDown,
+  ImageOff,
+  Maximize2,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import { APP_BASE_PATH } from "@/lib/constants";
 import { resolveJournalSelection } from "@/lib/selection";
-import type { DestinationContentResponse, DestinationOption, GalleryImage, JournalPageData, JournalSelection } from "@/types";
+import type {
+  Country,
+  CountryGalleryImage,
+  CountryGalleryResponse,
+  JournalPageData,
+  JournalSelection,
+} from "@/types";
 
 const CACHE_DURATION_MS = 60_000;
-const contentCache = new Map<string, { content: DestinationContentResponse; expires: number }>();
-const GALLERY_IMAGE_SIZES = "(max-height: 500px) and (orientation: landscape) and (max-width: 1000px) min(65svh, 320px), (max-width: 700px) min(94vw, 51svh, 480px), 560px";
+const countryCache = new Map<string, { content: CountryGalleryResponse; expires: number }>();
+const inFlightCountryRequests = new Map<string, Promise<CountryGalleryResponse | null>>();
+const preloadedImageUrls = new Set<string>();
 
-type ContentResult = { content: DestinationContentResponse; error?: never } | { content?: never; error: string };
+const STACK_IMAGE_SIZES = "(max-width: 700px) 90vw, 620px";
+const LIGHTBOX_IMAGE_SIZES = "94vw";
+const MAX_VISIBLE_STACK = 8;
+const SCROLL_STEP_PX = 220;
 
-function getCachedContent(key: string): ContentResult | null {
-  const cached = contentCache.get(key);
+const COUNTRY_ARTWORK: Record<string, string> = {
+  IN: "/pixel-journal/countries/india.webp",
+  TH: "/pixel-journal/countries/thailand.webp",
+  AE: "/pixel-journal/countries/uae.webp",
+};
+
+interface GridPoint {
+  x: number;
+  y: number;
+}
+
+interface DustPuff {
+  id: number;
+  x: number;
+  y: number;
+}
+
+type CountryContentResult =
+  | { content: CountryGalleryResponse; error?: never }
+  | { content?: never; error: string };
+
+function isLowBandwidthConnection(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const connection = (
+    navigator as Navigator & {
+      connection?: { saveData?: boolean; effectiveType?: string };
+    }
+  ).connection;
+  return Boolean(connection?.saveData || /(^|-)2g$/.test(connection?.effectiveType ?? ""));
+}
+
+function preloadGalleryPhotos(images: CountryGalleryImage[], startIndex: number, count: number) {
+  if (typeof window === "undefined" || !images.length || isLowBandwidthConnection()) return;
+  const end = Math.min(images.length, startIndex + count);
+  for (let i = Math.max(0, startIndex); i < end; i++) {
+    const target = images[i];
+    if (!target || preloadedImageUrls.has(target.url)) continue;
+    preloadedImageUrls.add(target.url);
+    const { props } = getImageProps({
+      src: target.url,
+      alt: target.caption,
+      fill: true,
+      sizes: STACK_IMAGE_SIZES,
+    });
+    const img = new window.Image();
+    img.decoding = "async";
+    if (props.sizes) img.sizes = props.sizes;
+    if (props.srcSet) img.srcset = props.srcSet;
+    img.src = props.src;
+  }
+}
+
+function getCachedCountryContent(countryId: string): CountryContentResult | null {
+  const cached = countryCache.get(countryId);
   return cached && cached.expires > Date.now() ? { content: cached.content } : null;
 }
 
-function useDestinationContent(destination: DestinationOption) {
-  const [result, setResult] = useState<ContentResult | null>(() => getCachedContent(destination.key));
+function fetchCountryGalleryData(countryId: string): Promise<CountryGalleryResponse | null> {
+  const cached = getCachedCountryContent(countryId);
+  if (cached?.content) {
+    return Promise.resolve(cached.content);
+  }
+
+  const existing = inFlightCountryRequests.get(countryId);
+  if (existing) return existing;
+
+  const params = new URLSearchParams({ countryId });
+  const request = fetch(`${APP_BASE_PATH}/api/gallery/country?${params}`, {
+    cache: "no-store",
+  })
+    .then(async (response) => {
+      if (!response.ok) return null;
+      const content = (await response.json()) as CountryGalleryResponse;
+      if (content.configured) {
+        countryCache.set(countryId, { content, expires: Date.now() + CACHE_DURATION_MS });
+      }
+      return content;
+    })
+    .catch(() => null)
+    .finally(() => {
+      inFlightCountryRequests.delete(countryId);
+    });
+
+  inFlightCountryRequests.set(countryId, request);
+  return request;
+}
+
+function prefetchCountryGallery(countryId: string, preloadImagesCount = 0) {
+  void fetchCountryGalleryData(countryId).then((content) => {
+    if (content?.images.length && preloadImagesCount > 0) {
+      preloadGalleryPhotos(content.images, 0, preloadImagesCount);
+    }
+  });
+}
+
+function getFolderPositions(countries: Country[]): Record<string, GridPoint> {
+  const presets: Record<number, GridPoint[]> = {
+    1: [{ x: 64, y: 54 }],
+    2: [
+      { x: 26, y: 54 },
+      { x: 74, y: 54 },
+    ],
+    3: [
+      { x: 22, y: 42 },
+      { x: 78, y: 44 },
+      { x: 56, y: 74 },
+    ],
+    4: [
+      { x: 22, y: 40 },
+      { x: 76, y: 40 },
+      { x: 25, y: 73 },
+      { x: 74, y: 73 },
+    ],
+  };
+
+  const coords = presets[countries.length];
+  const map: Record<string, GridPoint> = {};
+  countries.forEach((country, idx) => {
+    if (coords && coords[idx]) {
+      map[country.id] = coords[idx];
+    } else {
+      const angle = (idx / Math.max(1, countries.length)) * Math.PI * 2 - Math.PI / 2;
+      map[country.id] = {
+        x: Math.round(50 + Math.cos(angle) * 30),
+        y: Math.round(56 + Math.sin(angle) * 22),
+      };
+    }
+  });
+  return map;
+}
+
+function useCountryGallery(countryId: string) {
+  const [result, setResult] = useState<CountryContentResult | null>(() =>
+    getCachedCountryContent(countryId)
+  );
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    if (getCachedContent(destination.key)) return;
+    if (getCachedCountryContent(countryId)) return;
 
-    const controller = new AbortController();
     let active = true;
-    const params = new URLSearchParams({
-      countryId: destination.countryId,
-      destinationId: destination.destination.id,
+    void fetchCountryGalleryData(countryId).then((content) => {
+      if (!active) return;
+      if (content) {
+        setResult({ content });
+      } else {
+        setResult({ error: "The journal couldn’t be loaded. Please try again." });
+      }
     });
 
-    async function load() {
-      try {
-        const response = await fetch(`${APP_BASE_PATH}/api/gallery?${params}`, {
-          signal: controller.signal,
-          cache: "no-store",
-        });
-        if (!response.ok) throw new Error("Could not load this destination.");
-        const content = await response.json() as DestinationContentResponse;
-        if (!active) return;
-        if (content.configured && !content.warnings?.length) {
-          contentCache.set(destination.key, { content, expires: Date.now() + CACHE_DURATION_MS });
-        }
-        setResult({ content });
-      } catch {
-        if (active) setResult({ error: "The journal couldn’t be loaded. Please try again." });
-      }
-    }
-
-    void load();
     return () => {
       active = false;
-      controller.abort();
     };
-  }, [destination, attempt]);
+  }, [countryId, attempt]);
 
   const retry = () => {
-    contentCache.delete(destination.key);
+    countryCache.delete(countryId);
+    inFlightCountryRequests.delete(countryId);
     setResult(null);
     setAttempt((previous) => previous + 1);
   };
@@ -68,259 +198,769 @@ function useDestinationContent(destination: DestinationOption) {
   return { result, retry };
 }
 
-// Render the supported journal blocks without injecting HTML from the bucket.
-function ExperienceText({ body, format }: { body: string; format: DestinationContentResponse["experienceFormat"] }) {
-  const lines = body.replace(/\r\n?/g, "\n").trim().split("\n");
-  const blocks: ReactNode[] = [];
-  let paragraph: string[] = [];
-  let list: string[] = [];
-  const flush = () => {
-    if (paragraph.length) {
-      blocks.push(<p key={`p-${blocks.length}`}>{paragraph.join(" ")}</p>);
-      paragraph = [];
-    }
-    if (list.length) {
-      blocks.push(<ul key={`ul-${blocks.length}`}>{list.map((item, index) => <li key={index}>{item}</li>)}</ul>);
-      list = [];
-    }
-  };
-
-  for (const line of lines) {
-    const heading = format === "markdown" ? line.match(/^#{1,6}\s+(.+)$/) : null;
-    const item = format === "markdown" ? line.match(/^[-*+]\s+(.+)$/) : null;
-    const quote = format === "markdown" ? line.match(/^>\s?(.*)$/) : null;
-    if (!line.trim()) {
-      flush();
-    } else if (heading) {
-      flush();
-      blocks.push(<h3 key={`h-${blocks.length}`}>{heading[1]}</h3>);
-    } else if (item) {
-      if (paragraph.length) flush();
-      list.push(item[1]);
-    } else if (quote) {
-      flush();
-      blocks.push(<blockquote key={`q-${blocks.length}`}>{quote[1]}</blockquote>);
-    } else {
-      if (list.length) flush();
-      paragraph.push(line.trim());
-    }
-  }
-  flush();
-  return <div className="experience-prose">{blocks}</div>;
-}
-
-function Photo({ image, first }: { image: GalleryImage; first: boolean }) {
+const PhotoFrame = memo(function PhotoFrame({
+  image,
+  priority,
+  sizes = STACK_IMAGE_SIZES,
+  className = "deck-photo",
+}: {
+  image: CountryGalleryImage;
+  priority: boolean;
+  sizes?: string;
+  className?: string;
+}) {
   const [failedSource, setFailedSource] = useState<string | null>(null);
   const [loadedSource, setLoadedSource] = useState<string | null>(null);
-  return failedSource === image.url ? (
-    <div className="photo-unavailable"><ImageOff size={28} strokeWidth={1} /><p>This photo is unavailable.</p></div>
-  ) : (
+
+  if (failedSource === image.url) {
+    return (
+      <div className="photo-unavailable">
+        <ImageOff size={28} strokeWidth={1.2} />
+        <p>This photo is unavailable.</p>
+      </div>
+    );
+  }
+
+  return (
     <>
-    {loadedSource !== image.url && <div className="photo-loading" role="status"><span className="sr-only">Loading photo</span></div>}
-    <Image
-      src={image.url}
-      alt={image.caption}
-      fill
-      sizes={GALLERY_IMAGE_SIZES}
-      loading="eager"
-      fetchPriority={first ? "high" : "auto"}
-      className="gallery-photo"
-      draggable={false}
-      onLoad={() => setLoadedSource(image.url)}
-      onError={() => setFailedSource(image.url)}
-    />
+      {loadedSource !== image.url && (
+        <div className="photo-loading" role="status">
+          <span className="sr-only">Loading photo</span>
+        </div>
+      )}
+      <Image
+        src={image.url}
+        alt={image.caption}
+        fill
+        sizes={sizes}
+        loading={priority ? "eager" : "lazy"}
+        decoding="async"
+        fetchPriority={priority ? "high" : "auto"}
+        className={className}
+        draggable={false}
+        onLoad={() => setLoadedSource(image.url)}
+        onError={() => setFailedSource(image.url)}
+      />
     </>
   );
-}
+});
 
-function PhotoCarousel({ images, destinationName }: { images: GalleryImage[]; destinationName: string }) {
-  const [index, setIndex] = useState(0);
-  const [direction, setDirection] = useState(1);
-  const touchStart = useRef<{ x: number; y: number } | null>(null);
+function FullscreenPhotoModal({
+  images,
+  index,
+  countryName,
+  onClose,
+  onMove,
+}: {
+  images: CountryGalleryImage[];
+  index: number;
+  countryName: string;
+  onClose: () => void;
+  onMove: (step: number) => void;
+}) {
   const reducedMotion = useReducedMotion();
+  const touchStart = useRef<{ x: number; y: number } | null>(null);
   const image = images[index];
   const canNavigate = images.length > 1;
 
   useEffect(() => {
-    if (images.length < 2) return;
-    const connection = (navigator as Navigator & {
-      connection?: { saveData?: boolean; effectiveType?: string };
-    }).connection;
-    if (connection?.saveData || /(^|-)2g$/.test(connection?.effectiveType ?? "")) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
 
-    const neighbors = new Set([(index + 1) % images.length, (index - 1 + images.length) % images.length]);
-    for (const position of neighbors) {
-      const neighbor = images[position];
-      const { props } = getImageProps({ src: neighbor.url, alt: neighbor.caption, fill: true, sizes: GALLERY_IMAGE_SIZES });
-      const preload = new window.Image();
-      preload.decoding = "async";
-      if (props.sizes) preload.sizes = props.sizes;
-      if (props.srcSet) preload.srcset = props.srcSet;
-      preload.src = props.src;
-    }
-  }, [images, index]);
-
-  function move(step: number) {
-    if (!canNavigate) return;
-    setDirection(step);
-    setIndex((current) => (current + step + images.length) % images.length);
-  }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      } else if (event.key === "ArrowLeft" && canNavigate) {
+        event.preventDefault();
+        onMove(-1);
+      } else if (event.key === "ArrowRight" && canNavigate) {
+        event.preventDefault();
+        onMove(1);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", handleKeyDown, true);
+    };
+  }, [canNavigate, onClose, onMove]);
 
   return (
-    <div
-      className="carousel"
-      role="region"
-      aria-roledescription="carousel"
-      aria-label={`${destinationName} photos`}
-      onKeyDown={(event) => {
-        if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-          event.preventDefault();
-          move(event.key === "ArrowLeft" ? -1 : 1);
-        }
-      }}
+    <motion.div
+      className="lightbox-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`${image.destinationName} fullscreen photo ${index + 1} of ${images.length}`}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: reducedMotion ? 0 : 0.2 }}
+      onClick={onClose}
     >
-      <div className="carousel-stage">
-        <div className="card-stack" data-stacked={canNavigate}>
-          <div className="card-back card-back-far" aria-hidden="true" />
-          <div className="card-back card-back-near" aria-hidden="true" />
-          <div
-            className="photo-card"
-            onTouchStart={(event) => {
-              if (event.touches.length !== 1) {
-                touchStart.current = null;
-                return;
-              }
-              touchStart.current = { x: event.touches[0].clientX, y: event.touches[0].clientY };
-            }}
-            onTouchCancel={() => { touchStart.current = null; }}
-            onTouchEnd={(event) => {
-              if (!touchStart.current || event.touches.length > 0 || !event.changedTouches.length) return;
-              const dx = event.changedTouches[0].clientX - touchStart.current.x;
-              const dy = event.changedTouches[0].clientY - touchStart.current.y;
-              if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy)) move(dx < 0 ? 1 : -1);
-              touchStart.current = null;
-            }}
-          >
-            <div className="photo-viewport">
-              <AnimatePresence initial={false} mode="wait" custom={direction}>
-                <motion.div
-                  key={image.id}
-                  custom={direction}
-                  variants={{
-                    enter: (step: number) => ({ opacity: 0, x: reducedMotion ? 0 : step * 24 }),
-                    visible: { opacity: 1, x: 0 },
-                    exit: (step: number) => ({ opacity: 0, x: reducedMotion ? 0 : step * -24 }),
-                  }}
-                  initial="enter"
-                  animate="visible"
-                  exit="exit"
-                  transition={{ duration: reducedMotion ? 0 : 0.18 }}
-                  className="photo-slide"
-                  role="group"
-                  aria-roledescription="slide"
-                  aria-label={`${index + 1} of ${images.length}`}
-                >
-                  <Photo image={image} first={index === 0} />
-                </motion.div>
-              </AnimatePresence>
-            </div>
-            <div className="photo-card-footer" aria-live="polite" aria-atomic="true">
-              <span className="photo-caption">{image.caption}</span>
-              <span className="photo-number">{String(index + 1).padStart(2, "0")}</span>
-            </div>
+      <motion.div
+        className="lightbox-shell"
+        initial={reducedMotion ? false : { scale: 0.95, opacity: 0 }}
+        animate={{ scale: 1, opacity: 1 }}
+        exit={reducedMotion ? { opacity: 0 } : { scale: 0.96, opacity: 0 }}
+        transition={{ duration: reducedMotion ? 0 : 0.24, ease: [0.22, 1, 0.36, 1] }}
+        onClick={(event) => event.stopPropagation()}
+        onTouchStart={(event) => {
+          if (event.touches.length !== 1) return;
+          touchStart.current = { x: event.touches[0].clientX, y: event.touches[0].clientY };
+        }}
+        onTouchEnd={(event) => {
+          if (!touchStart.current || !event.changedTouches.length) return;
+          const dx = event.changedTouches[0].clientX - touchStart.current.x;
+          const dy = event.changedTouches[0].clientY - touchStart.current.y;
+          if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy)) onMove(dx < 0 ? 1 : -1);
+          touchStart.current = null;
+        }}
+      >
+        <div className="lightbox-topbar">
+          <div className="lightbox-meta">
+            <span className="lightbox-place">{image.destinationName}</span>
+            <span className="lightbox-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="lightbox-country">{countryName}</span>
+            <span className="lightbox-index">
+              {String(index + 1).padStart(2, "0")} / {String(images.length).padStart(2, "0")}
+            </span>
           </div>
+          <button
+            type="button"
+            className="lightbox-close"
+            onClick={onClose}
+            aria-label="Close fullscreen photo"
+          >
+            <X size={18} />
+          </button>
         </div>
-      </div>
-      <div className="carousel-controls">
-        <button type="button" className="arrow-button" onClick={() => move(-1)} disabled={!canNavigate} aria-label="Previous photo">
-          <ArrowLeft size={19} strokeWidth={1.5} />
-        </button>
-        <span className="carousel-position" aria-live="polite" aria-atomic="true">
-          <span>{index + 1}</span><span aria-hidden="true">/</span><span className="sr-only"> of </span><span>{images.length}</span>
-        </span>
-        <button type="button" className="arrow-button" onClick={() => move(1)} disabled={!canNavigate} aria-label="Next photo">
-          <ArrowRight size={19} strokeWidth={1.5} />
-        </button>
-      </div>
-    </div>
+
+        <div className="lightbox-stage">
+          {canNavigate && (
+            <button
+              type="button"
+              className="lightbox-arrow lightbox-prev"
+              onClick={() => onMove(-1)}
+              aria-label="Previous photo"
+            >
+              <ArrowLeft size={20} />
+            </button>
+          )}
+          <div className="lightbox-image-frame">
+            <PhotoFrame
+              key={image.id}
+              image={image}
+              priority
+              sizes={LIGHTBOX_IMAGE_SIZES}
+              className="lightbox-photo"
+            />
+          </div>
+          {canNavigate && (
+            <button
+              type="button"
+              className="lightbox-arrow lightbox-next"
+              onClick={() => onMove(1)}
+              aria-label="Next photo"
+            >
+              <ArrowRight size={20} />
+            </button>
+          )}
+        </div>
+
+        <div className="lightbox-footer">
+          <p className="lightbox-caption">{image.caption}</p>
+        </div>
+      </motion.div>
+    </motion.div>
   );
 }
 
-function DestinationJournal({ destination }: { destination: DestinationOption }) {
-  const { result, retry } = useDestinationContent(destination);
+function CountryScrollDeck({
+  country,
+  allCountryCities,
+  initialDestinationKey,
+  onBack,
+  onActiveCityChange,
+}: {
+  country: Country;
+  allCountryCities: { key: string; id: string; name: string }[];
+  initialDestinationKey: string;
+  onBack: () => void;
+  onActiveCityChange: (destinationKey: string, destinationId: string, destinationName: string) => void;
+}) {
+  const { result, retry } = useCountryGallery(country.id);
+  // Only integer card boundaries trigger React re-renders; fractional 60/120fps motion writes directly to DOM refs!
+  const [baseIndex, setBaseIndex] = useState(0);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+
+  const reducedMotion = useReducedMotion();
+  const initialJumpDoneRef = useRef(false);
+  const snapTimerRef = useRef<number | null>(null);
+  const lastReportedCityRef = useRef<string>("");
+  const targetPosRef = useRef(0);
+  const smoothPosRef = useRef(0);
+  const baseIndexRef = useRef(0);
+  const activeIndexRef = useRef(0);
+  const cardRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+  const shadeRefs = useRef<Map<number, HTMLSpanElement>>(new Map());
+
   const content = result?.content;
   const loading = result === null;
   const unavailable = content?.configured === false;
-  const images = content?.images ?? [];
+  const images = useMemo(() => content?.images ?? [], [content?.images]);
+
+  const citiesWithPhotos = useMemo(() => {
+    const seen = new Map<string, { key: string; id: string; name: string; firstIndex: number }>();
+    images.forEach((img, idx) => {
+      if (!seen.has(img.destinationKey)) {
+        seen.set(img.destinationKey, {
+          key: img.destinationKey,
+          id: img.destinationId,
+          name: img.destinationName,
+          firstIndex: idx,
+        });
+      }
+    });
+    return [...seen.values()];
+  }, [images]);
+
+  const maxIndex = Math.max(0, images.length - 1);
+  const safeBaseIndex = Math.max(0, Math.min(maxIndex, baseIndex));
+  const safeActiveIndex = Math.max(0, Math.min(maxIndex, activeIndex));
+  const activeImage = images[safeActiveIndex];
+
+  // Pure GPU-composited transform + opacity updater (zero React re-render per frame!)
+  const applyCardTransforms = useCallback(
+    (pos: number) => {
+      const clamped = Math.max(0, Math.min(maxIndex, pos));
+      const base = Math.floor(clamped);
+      const frac = clamped - base;
+      const count = Math.min(MAX_VISIBLE_STACK + 1, images.length - base);
+
+      for (let depth = 0; depth < count; depth++) {
+        const itemIdx = base + depth;
+        const cardEl = cardRefs.current.get(itemIdx);
+        if (!cardEl) continue;
+
+        const effectiveDepth = depth - frac;
+        let translateY = -effectiveDepth * 22;
+        let scale = 1 - effectiveDepth * 0.05;
+        let opacity = 1;
+        let shadeOpacity = Math.min(0.42, Math.max(0, effectiveDepth) * 0.055);
+
+        if (depth === 0 && frac > 0) {
+          const exitEase = 1 - (1 - frac) ** 2.2;
+          translateY = exitEase * 140;
+          scale = 1 + exitEase * 0.03;
+          opacity = Math.max(0, 1 - frac * 1.25);
+          shadeOpacity = 0;
+        } else if (effectiveDepth > MAX_VISIBLE_STACK - 1) {
+          opacity = Math.max(0, MAX_VISIBLE_STACK - effectiveDepth);
+        }
+
+        cardEl.style.transform = `translate3d(0, ${translateY}px, 0) scale(${scale})`;
+        cardEl.style.opacity = String(opacity);
+        cardEl.style.pointerEvents = depth === 0 && frac > 0.45 ? "none" : "auto";
+
+        const shadeEl = shadeRefs.current.get(itemIdx);
+        if (shadeEl) {
+          shadeEl.style.opacity = String(shadeOpacity);
+        }
+      }
+    },
+    [images.length, maxIndex]
+  );
+
+  const scrollToIndex = useCallback(
+    (targetIdx: number, instant = false) => {
+      const clamped = Math.max(0, Math.min(maxIndex, targetIdx));
+      if (snapTimerRef.current !== null) {
+        window.clearTimeout(snapTimerRef.current);
+        snapTimerRef.current = null;
+      }
+      window.scrollTo({
+        top: clamped * SCROLL_STEP_PX,
+        behavior: instant || reducedMotion ? "auto" : "smooth",
+      });
+    },
+    [maxIndex, reducedMotion]
+  );
+
+  // Sync DOM card positions before paint whenever the visible slice shifts
+  useLayoutEffect(() => {
+    if (!images.length) return;
+    applyCardTransforms(smoothPosRef.current);
+  }, [safeBaseIndex, images.length, applyCardTransforms]);
+
+  // If opened from a shared URL with a specific city, jump straight to that city's first photo once loaded
+  useEffect(() => {
+    if (initialJumpDoneRef.current || !images.length) return;
+    initialJumpDoneRef.current = true;
+    const match = citiesWithPhotos.find((c) => c.key === initialDestinationKey);
+    const startIdx = match ? match.firstIndex : 0;
+    const frame = requestAnimationFrame(() => {
+      window.scrollTo({ top: startIdx * SCROLL_STEP_PX, behavior: "auto" });
+      targetPosRef.current = startIdx;
+      smoothPosRef.current = startIdx;
+      baseIndexRef.current = startIdx;
+      activeIndexRef.current = startIdx;
+      setBaseIndex(startIdx);
+      setActiveIndex(startIdx);
+      applyCardTransforms(startIdx);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [applyCardTransforms, citiesWithPhotos, images.length, initialDestinationKey]);
+
+  // Smooth frame-rate-independent damped scroll loop (mutates DOM directly, React updates only on card change)
+  useEffect(() => {
+    if (!images.length) return;
+    let rafId = 0;
+    let lastTime = 0;
+
+    const commitPosition = (nextPos: number) => {
+      smoothPosRef.current = nextPos;
+      const nextBase = Math.max(0, Math.min(maxIndex, Math.floor(nextPos)));
+      const nextActive = Math.max(0, Math.min(maxIndex, Math.round(nextPos)));
+
+      if (nextBase !== baseIndexRef.current) {
+        baseIndexRef.current = nextBase;
+        setBaseIndex(nextBase);
+      }
+      if (nextActive !== activeIndexRef.current) {
+        activeIndexRef.current = nextActive;
+        setActiveIndex(nextActive);
+      }
+      applyCardTransforms(nextPos);
+    };
+
+    const tick = (now: number) => {
+      const dt = lastTime ? Math.min(0.05, (now - lastTime) / 1000) : 0.016;
+      lastTime = now;
+
+      const target = targetPosRef.current;
+      const current = smoothPosRef.current;
+      const diff = target - current;
+
+      if (reducedMotion || Math.abs(diff) < 0.0008) {
+        commitPosition(target);
+        rafId = 0;
+        lastTime = 0;
+        return;
+      }
+
+      const alpha = 1 - Math.exp(-dt * 11);
+      commitPosition(current + diff * alpha);
+      rafId = requestAnimationFrame(tick);
+    };
+
+    const startLoop = () => {
+      if (!rafId) {
+        lastTime = 0;
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    const onScroll = () => {
+      targetPosRef.current = Math.max(0, Math.min(maxIndex, window.scrollY / SCROLL_STEP_PX));
+      startLoop();
+
+      if (snapTimerRef.current !== null) {
+        window.clearTimeout(snapTimerRef.current);
+      }
+      snapTimerRef.current = window.setTimeout(() => {
+        const current = Math.max(0, Math.min(maxIndex, window.scrollY / SCROLL_STEP_PX));
+        const nearest = Math.round(current);
+        if (Math.abs(current - nearest) > 0.035) {
+          window.scrollTo({
+            top: nearest * SCROLL_STEP_PX,
+            behavior: reducedMotion ? "auto" : "smooth",
+          });
+        }
+      }, 240);
+    };
+
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      if (rafId) cancelAnimationFrame(rafId);
+      if (snapTimerRef.current !== null) window.clearTimeout(snapTimerRef.current);
+    };
+  }, [applyCardTransforms, images.length, maxIndex, reducedMotion]);
+
+  // Keyboard arrow stepping when lightbox is closed
+  useEffect(() => {
+    if (!images.length || lightboxOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.target as HTMLElement)?.tagName === "SELECT") return;
+      if (event.key === "ArrowDown" || event.key === "ArrowRight") {
+        event.preventDefault();
+        scrollToIndex(activeIndexRef.current + 1);
+      } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
+        event.preventDefault();
+        scrollToIndex(activeIndexRef.current - 1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [images.length, lightboxOpen, scrollToIndex]);
+
+  // Sync active city back to HUD & URL as the user scrolls across cities
+  useEffect(() => {
+    if (!activeImage) return;
+    if (lastReportedCityRef.current === activeImage.destinationKey) return;
+    lastReportedCityRef.current = activeImage.destinationKey;
+    onActiveCityChange(
+      activeImage.destinationKey,
+      activeImage.destinationId,
+      activeImage.destinationName
+    );
+  }, [activeImage, onActiveCityChange]);
+
+  // Preload upcoming stacked photos ahead of the active index
+  useEffect(() => {
+    preloadGalleryPhotos(images, safeActiveIndex + 1, 5);
+  }, [images, safeActiveIndex]);
+
+  const visibleSlice = useMemo(() => {
+    if (!images.length) return [];
+    const list: { image: CountryGalleryImage; itemIdx: number; depth: number }[] = [];
+    const count = Math.min(MAX_VISIBLE_STACK + 1, images.length - safeBaseIndex);
+    for (let depth = 0; depth < count; depth++) {
+      const itemIdx = safeBaseIndex + depth;
+      list.push({ image: images[itemIdx], itemIdx, depth });
+    }
+    return list;
+  }, [safeBaseIndex, images]);
+
+  const dotIndices = useMemo(() => {
+    const maxDots = 9;
+    if (images.length <= maxDots) {
+      return images.map((_, i) => i);
+    }
+    const half = Math.floor(maxDots / 2);
+    let start = safeActiveIndex - half;
+    if (start < 0) start = 0;
+    if (start + maxDots > images.length) start = images.length - maxDots;
+    return Array.from({ length: maxDots }, (_, k) => start + k);
+  }, [images, safeActiveIndex]);
+
+  const moveFromLightbox = useCallback(
+    (step: number) => {
+      if (!images.length) return;
+      const next = (activeIndexRef.current + step + images.length) % images.length;
+      targetPosRef.current = next;
+      smoothPosRef.current = next;
+      baseIndexRef.current = next;
+      activeIndexRef.current = next;
+      scrollToIndex(next, true);
+      setBaseIndex(next);
+      setActiveIndex(next);
+      applyCardTransforms(next);
+    },
+    [applyCardTransforms, images.length, scrollToIndex]
+  );
+
+  const trackHeightStyle =
+    images.length > 1
+      ? { height: `calc(100svh + ${(images.length - 1) * SCROLL_STEP_PX}px)` }
+      : undefined;
+
+  const stackTopPad = Math.min(MAX_VISIBLE_STACK - 1, Math.max(0, images.length - 1)) * 22;
 
   return (
     <>
-      <section className="gallery-section" aria-labelledby="gallery-heading" aria-busy={loading}>
-        <div className="section-heading">
-          <div><h1 id="gallery-heading">{destination.destination.name}</h1></div>
-          <span className="location-tag"><MapPin size={13} aria-hidden="true" />{destination.countryName}</span>
+      <div className="country-scroll-track" style={trackHeightStyle}>
+        <div className="country-sticky-viewport">
+          <motion.section
+            className="split-stage"
+            aria-label={`${country.name} photo carousel`}
+            initial={reducedMotion ? false : { opacity: 0, y: 14 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 10 }}
+            transition={{ duration: reducedMotion ? 0 : 0.28, ease: [0.22, 1, 0.36, 1] }}
+          >
+            {/* LEFT COLUMN: 100% Transparent — Navigate button, Active City Name, Alphabetical Dropdown, Image Description */}
+            <div className="split-left">
+              <div className="split-top-actions">
+                <button
+                  type="button"
+                  className="navigate-pill-btn"
+                  onClick={() => {
+                    window.scrollTo({ top: 0, behavior: "auto" });
+                    onBack();
+                  }}
+                >
+                  <ArrowLeft size={15} />
+                  <span>navigate</span>
+                </button>
+              </div>
+
+              <h1 className="split-live-city" aria-live="polite">
+                {activeImage ? activeImage.destinationName : country.name}
+              </h1>
+
+              {(citiesWithPhotos.length > 0 || allCountryCities.length > 0) && (
+                <div className="city-select-wrap">
+                  <select
+                    aria-label="Jump to a city"
+                    value={
+                      activeImage?.destinationKey ??
+                      citiesWithPhotos[0]?.key ??
+                      allCountryCities[0]?.key ??
+                      ""
+                    }
+                    disabled={citiesWithPhotos.length === 0}
+                    onChange={(event) => {
+                      const picked = citiesWithPhotos.find((c) => c.key === event.target.value);
+                      if (picked) {
+                        scrollToIndex(picked.firstIndex);
+                      }
+                    }}
+                  >
+                    {(citiesWithPhotos.length > 0 ? citiesWithPhotos : allCountryCities).map(
+                      (city) => (
+                        <option key={city.key} value={city.key}>
+                          {city.name}
+                        </option>
+                      )
+                    )}
+                  </select>
+                  <ChevronDown size={15} aria-hidden="true" />
+                </div>
+              )}
+
+              {activeImage && (
+                <div className="split-image-description" aria-live="polite" aria-atomic="true">
+                  <p className="split-image-caption">{activeImage.caption}</p>
+                </div>
+              )}
+            </div>
+
+            {/* RIGHT COLUMN: GPU-Accelerated Scroll-Driven 8-Card Stacked Rolodex Deck */}
+            <div className="split-right">
+              {loading ? (
+                <div className="gallery-loading" role="status">
+                  <div className="skeleton-card" />
+                  <p>Finding the moments…</p>
+                </div>
+              ) : result.error || unavailable ? (
+                <div className="gallery-empty" role="status">
+                  <ImageOff size={30} strokeWidth={1.2} aria-hidden="true" />
+                  <h3>{unavailable ? "Photos are temporarily unavailable" : "A little detour"}</h3>
+                  <p>
+                    {result.error ??
+                      "Photos and stories are temporarily unavailable. Please check back soon."}
+                  </p>
+                  <button type="button" className="retry-button" onClick={retry}>
+                    <RefreshCw size={14} />
+                    Try again
+                  </button>
+                </div>
+              ) : images.length ? (
+                <div
+                  className="rolodex-wrap"
+                  role="region"
+                  aria-roledescription="carousel"
+                  aria-label={`${country.name} all-city photo stack`}
+                >
+                  <div className="rolodex-layout">
+                    <div
+                      className="rolodex-stage"
+                      style={{ paddingTop: `${stackTopPad}px` }}
+                    >
+                      {visibleSlice.map(({ image, itemIdx, depth }) => {
+                        const isFront = itemIdx === safeActiveIndex;
+                        const zIndex = 40 - depth;
+
+                        return (
+                          <button
+                            key={image.id}
+                            ref={(el) => {
+                              if (el) cardRefs.current.set(itemIdx, el);
+                              else cardRefs.current.delete(itemIdx);
+                            }}
+                            type="button"
+                            className={`rolodex-card${isFront ? " is-front" : ""}`}
+                            style={{ zIndex }}
+                            onClick={() => {
+                              if (isFront) {
+                                setLightboxOpen(true);
+                              } else {
+                                scrollToIndex(itemIdx);
+                              }
+                            }}
+                            aria-label={
+                              isFront
+                                ? `Open ${image.destinationName} photo fullscreen: ${image.caption}`
+                                : `Scroll to ${image.destinationName} photo ${itemIdx + 1}`
+                            }
+                          >
+                            <div className="rolodex-viewport">
+                              <PhotoFrame image={image} priority={depth <= 2} />
+                              <span
+                                ref={(el) => {
+                                  if (el) shadeRefs.current.set(itemIdx, el);
+                                  else shadeRefs.current.delete(itemIdx);
+                                }}
+                                className="rolodex-depth-shade"
+                                aria-hidden="true"
+                              />
+                              {isFront && (
+                                <span className="rolodex-zoom-badge" aria-hidden="true">
+                                  <Maximize2 size={13} />
+                                  <span>FULLSCREEN</span>
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {images.length > 1 && (
+                      <div className="rolodex-rail" aria-label="Scroll progress">
+                        <span className="rail-scroll-label" aria-hidden="true">
+                          ← SCROLL →
+                        </span>
+                        <div className="rail-dots" role="tablist">
+                          {dotIndices.map((dotIdx) => {
+                            const isActive = dotIdx === safeActiveIndex;
+                            return (
+                              <button
+                                key={dotIdx}
+                                type="button"
+                                role="tab"
+                                aria-selected={isActive}
+                                className={`rail-dot${isActive ? " is-active" : ""}`}
+                                onClick={() => scrollToIndex(dotIdx)}
+                                aria-label={`Jump to photo ${dotIdx + 1} (${images[dotIdx]?.destinationName})`}
+                              />
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="gallery-empty">
+                  <ImageOff size={30} strokeWidth={1.2} aria-hidden="true" />
+                  <h3>Memories still to be framed</h3>
+                  <p>Photos from {country.name} will find their way here soon.</p>
+                </div>
+              )}
+            </div>
+          </motion.section>
         </div>
-        {loading ? (
-          <div className="gallery-loading" role="status"><div className="skeleton-card" /><p>Finding the moments…</p></div>
-        ) : result.error || unavailable ? (
-          <div className="gallery-empty" role="status">
-            <ImageOff size={30} strokeWidth={1} aria-hidden="true" />
-            <h3>{unavailable ? "Photos are temporarily unavailable" : "A little detour"}</h3>
-            <p>{result.error ?? "Photos and stories are temporarily unavailable. Please check back soon."}</p>
-            <button type="button" className="retry-button" onClick={retry}><RefreshCw size={14} />Try again</button>
-          </div>
-        ) : images.length ? (
-          <PhotoCarousel images={images} destinationName={destination.destination.name} />
-        ) : (
-          <div className="gallery-empty"><ImageOff size={30} strokeWidth={1} aria-hidden="true" /><h3>Memories still to be framed</h3><p>Photos from {destination.destination.name} will find their way here soon.</p></div>
+      </div>
+
+      <AnimatePresence>
+        {lightboxOpen && activeImage && (
+          <FullscreenPhotoModal
+            images={images}
+            index={safeActiveIndex}
+            countryName={country.name}
+            onClose={() => setLightboxOpen(false)}
+            onMove={moveFromLightbox}
+          />
         )}
-      </section>
-      <section className="experience-section" aria-labelledby="experience-heading" aria-busy={loading}>
-        <details className="experience-disclosure">
-          <summary className="experience-toggle">
-            <div className="experience-heading"><h2 id="experience-heading">Personal experience<span className="heading-period">.</span></h2></div>
-            <ChevronDown className="experience-chevron" size={22} aria-hidden="true" />
-          </summary>
-          <div className="experience-body">
-        {loading ? (
-          <div className="experience-loading" role="status"><span className="sr-only">Loading personal experience</span><div /><div /><div /></div>
-        ) : result.error || unavailable || content?.warnings?.includes("experience") ? (
-          <div className="experience-empty">
-            <p>The story couldn’t be loaded right now.</p>
-            <button type="button" className="retry-button" onClick={retry}><RefreshCw size={14} aria-hidden="true" />Try again</button>
-          </div>
-        ) : content?.experience.trim() ? (
-          <ExperienceText body={content.experience} format={content.experienceFormat} />
-        ) : (
-          <p className="experience-empty">Some journeys take a little longer to put into words. The story of {destination.destination.name} is still being written.</p>
-        )}
-          </div>
-        </details>
-      </section>
+      </AnimatePresence>
     </>
   );
 }
 
-export default function TabibitoApp({ journalData, initialSelection }: { journalData: JournalPageData; initialSelection: JournalSelection }) {
+export default function TabibitoApp({
+  journalData,
+  initialSelection,
+}: {
+  journalData: JournalPageData;
+  initialSelection: JournalSelection;
+}) {
   const { countries, destinationsByCountry, totalCountries, totalDestinations } = journalData;
+  const folderPositions = useMemo(() => getFolderPositions(countries), [countries]);
+  const reducedMotion = useReducedMotion();
+
   const [selection, setSelection] = useState(initialSelection);
   const [selectionReady, setSelectionReady] = useState(false);
-  const { countryId, destinationKey, sort: destinationSort } = selection;
+  const [viewMode, setViewMode] = useState<"map" | "country">("map");
+
+  // Backpacker Rover state (continuous x/y driven directly on DOM via GPU translate3d!)
+  const [facing, setFacing] = useState<"right" | "left">("right");
+  const [isWalking, setIsWalking] = useState(false);
+  const [walkingToCountryId, setWalkingToCountryId] = useState<string | null>(null);
+  const [arrivedCountryId, setArrivedCountryId] = useState<string | null>(null);
+  const [routePath, setRoutePath] = useState<GridPoint[] | null>(null);
+  const [dustPuffs, setDustPuffs] = useState<DustPuff[]>([]);
+  const [clickPing, setClickPing] = useState<{ id: number; x: number; y: number } | null>(null);
+
+  const walkerPosRef = useRef<GridPoint>({ x: 50, y: 58 });
+  const walkerElRef = useRef<HTMLDivElement>(null);
+  const spriteWrapRef = useRef<HTMLDivElement>(null);
+  const facingRef = useRef<"right" | "left">("right");
+  const walkAnimRef = useRef<number | null>(null);
+  const openTimeoutRef = useRef<number | null>(null);
+  const dustCounterRef = useRef(0);
+  const gridRef = useRef<HTMLDivElement>(null);
+
+  const { countryId, destinationKey } = selection;
+
+  // Apply walker's GPU translate3d position directly without triggering layout or React re-render
+  const applyWalkerTransform = useCallback((pt: GridPoint) => {
+    const walkerEl = walkerElRef.current;
+    const gridEl = gridRef.current;
+    if (!walkerEl || !gridEl) return;
+    const pxX = (pt.x / 100) * gridEl.clientWidth;
+    const pxY = (pt.y / 100) * gridEl.clientHeight;
+    walkerEl.style.transform = `translate3d(${pxX}px, ${pxY}px, 0) translate(-50%, -80%)`;
+  }, []);
+
+  // Preload walking GIF upfront so there's zero frame-blink on the very first walk
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const preloadWalk = new window.Image();
+    preloadWalk.src = `${APP_BASE_PATH}/pixel-journal/backpacker-walk.gif`;
+  }, []);
+
+  // Keep walker pixel position synced on map mount and viewport resize
+  useLayoutEffect(() => {
+    if (viewMode !== "map") return;
+    applyWalkerTransform(walkerPosRef.current);
+    const onResize = () => applyWalkerTransform(walkerPosRef.current);
+    window.addEventListener("resize", onResize, { passive: true });
+    return () => window.removeEventListener("resize", onResize);
+  }, [viewMode, applyWalkerTransform]);
 
   useEffect(() => {
     let restoreFrame = 0;
     const restoreSelection = () => {
       const params = new URLSearchParams(window.location.search);
-      setSelection(resolveJournalSelection(journalData, {
+      const resolved = resolveJournalSelection(journalData, {
         country: params.get("country") ?? undefined,
         destination: params.get("destination") ?? undefined,
-        sort: params.get("sort") ?? undefined,
-      }));
+        sort: "alphabetical",
+      });
+      setSelection(resolved);
+      if (params.has("destination")) {
+        setViewMode("country");
+        const pos = folderPositions[resolved.countryId];
+        if (pos) {
+          const standPos = {
+            x: Math.max(10, Math.min(90, pos.x - 7)),
+            y: Math.min(84, pos.y + 9),
+          };
+          walkerPosRef.current = standPos;
+          setArrivedCountryId(resolved.countryId);
+        }
+      } else {
+        setViewMode("map");
+      }
       setSelectionReady(true);
     };
-    // Browsers can restore native select values after popstate or hydration.
-    // Reconcile on the next frame so the controls, heading, and gallery all
-    // reflect the URL after that restoration has finished.
     const scheduleRestore = () => {
       cancelAnimationFrame(restoreFrame);
       restoreFrame = requestAnimationFrame(restoreSelection);
@@ -333,68 +973,475 @@ export default function TabibitoApp({ journalData, initialSelection }: { journal
       window.removeEventListener("popstate", scheduleRestore);
       window.removeEventListener("pageshow", scheduleRestore);
     };
-  }, [journalData]);
+  }, [journalData, folderPositions]);
 
-  function changeSelection(next: JournalSelection) {
+  useEffect(() => {
+    if (viewMode !== "country") return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        window.scrollTo({ top: 0, behavior: "auto" });
+        setViewMode("map");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [viewMode]);
+
+  useEffect(() => {
+    return () => {
+      if (walkAnimRef.current !== null) cancelAnimationFrame(walkAnimRef.current);
+      if (openTimeoutRef.current !== null) window.clearTimeout(openTimeoutRef.current);
+    };
+  }, []);
+
+  const changeSelection = useCallback(
+    (next: JournalSelection, syncUrl = true) => {
+      if (syncUrl) {
+        const url = new URL(window.location.href);
+        const selected = journalData.destinationsByCountry[next.countryId]?.find(
+          (option) => option.key === next.destinationKey
+        );
+        url.searchParams.set("country", next.countryId);
+        if (selected) url.searchParams.set("destination", selected.destination.id);
+        else url.searchParams.delete("destination");
+        url.searchParams.set("sort", "alphabetical");
+        if (url.href !== window.location.href) window.history.pushState(null, "", url);
+      }
+      setSelection(next);
+    },
+    [journalData]
+  );
+
+  const handleActiveCityChange = useCallback(
+    (nextDestKey: string, nextDestId: string) => {
+      setSelection((prev) =>
+        prev.destinationKey === nextDestKey ? prev : { ...prev, destinationKey: nextDestKey }
+      );
+      const url = new URL(window.location.href);
+      url.searchParams.set("country", countryId);
+      url.searchParams.set("destination", nextDestId);
+      url.searchParams.set("sort", "alphabetical");
+      if (url.href !== window.location.href) {
+        window.history.replaceState(null, "", url);
+      }
+    },
+    [countryId]
+  );
+
+  const walkToPoint = useCallback(
+    (target: GridPoint, targetCountryId: string | null, onArrive?: () => void) => {
+      if (walkAnimRef.current !== null) {
+        cancelAnimationFrame(walkAnimRef.current);
+        walkAnimRef.current = null;
+      }
+      if (openTimeoutRef.current !== null) {
+        window.clearTimeout(openTimeoutRef.current);
+        openTimeoutRef.current = null;
+      }
+
+      const start = walkerPosRef.current;
+      const dx = target.x - start.x;
+      const dy = target.y - start.y;
+      const dist = Math.hypot(dx, dy);
+
+      if (dist < 2.2 || reducedMotion) {
+        if (Math.abs(dx) > 0.5) {
+          const dir = dx >= 0 ? "right" : "left";
+          facingRef.current = dir;
+          setFacing(dir);
+        }
+        walkerPosRef.current = target;
+        applyWalkerTransform(target);
+        setIsWalking(false);
+        setWalkingToCountryId(null);
+        setRoutePath(null);
+        if (targetCountryId) setArrivedCountryId(targetCountryId);
+        onArrive?.();
+        return;
+      }
+
+      const elbow: GridPoint = { x: target.x, y: start.y };
+      const waypoints =
+        Math.abs(dx) > 4 && Math.abs(dy) > 4 ? [start, elbow, target] : [start, target];
+      setRoutePath(waypoints);
+      setWalkingToCountryId(targetCountryId);
+      setArrivedCountryId(null);
+      setIsWalking(true);
+
+      const segLengths: number[] = [];
+      let totalLen = 0;
+      for (let i = 0; i < waypoints.length - 1; i++) {
+        const len = Math.hypot(
+          waypoints[i + 1].x - waypoints[i].x,
+          waypoints[i + 1].y - waypoints[i].y
+        );
+        segLengths.push(len);
+        totalLen += len;
+      }
+
+      const durationMs = Math.max(820, Math.min(2000, totalLen * 32));
+      const t0 = performance.now();
+      let lastDustTime = 0;
+
+      const step = (now: number) => {
+        const elapsed = now - t0;
+        const t = Math.min(1, elapsed / durationMs);
+        const eased = t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
+        const targetDist = eased * totalLen;
+
+        let accum = 0;
+        let currentPos = target;
+        let segDx = dx;
+        for (let i = 0; i < segLengths.length; i++) {
+          const segLen = segLengths[i];
+          if (targetDist <= accum + segLen || i === segLengths.length - 1) {
+            const localT = segLen > 0 ? (targetDist - accum) / segLen : 1;
+            const a = waypoints[i];
+            const b = waypoints[i + 1];
+            currentPos = {
+              x: a.x + (b.x - a.x) * localT,
+              y: a.y + (b.y - a.y) * localT,
+            };
+            segDx = b.x - a.x;
+            break;
+          }
+          accum += segLen;
+        }
+
+        if (Math.abs(segDx) > 0.2) {
+          const nextDir = segDx >= 0 ? "right" : "left";
+          if (facingRef.current !== nextDir) {
+            facingRef.current = nextDir;
+            spriteWrapRef.current?.classList.toggle("is-flipped", nextDir === "left");
+          }
+        }
+
+        walkerPosRef.current = currentPos;
+        applyWalkerTransform(currentPos);
+
+        if (now - lastDustTime > 200 && t < 0.92) {
+          lastDustTime = now;
+          const puffId = ++dustCounterRef.current;
+          const puffPos = { x: currentPos.x, y: currentPos.y + 3.5 };
+          setDustPuffs((prev) => [...prev.slice(-6), { id: puffId, ...puffPos }]);
+          window.setTimeout(() => {
+            setDustPuffs((prev) => prev.filter((p) => p.id !== puffId));
+          }, 620);
+        }
+
+        if (t < 1) {
+          walkAnimRef.current = requestAnimationFrame(step);
+        } else {
+          walkAnimRef.current = null;
+          setFacing(facingRef.current);
+          setIsWalking(false);
+          setWalkingToCountryId(null);
+          setRoutePath(null);
+          if (targetCountryId) setArrivedCountryId(targetCountryId);
+          onArrive?.();
+        }
+      };
+
+      walkAnimRef.current = requestAnimationFrame(step);
+    },
+    [applyWalkerTransform, reducedMotion]
+  );
+
+  const handleFolderClick = useCallback(
+    (country: Country) => {
+      // Prefetch country gallery + first 6 photos immediately while the chibi walks!
+      prefetchCountryGallery(country.id, 6);
+
+      const folderPt = folderPositions[country.id] ?? { x: 50, y: 54 };
+      const standX = folderPt.x > 50 ? Math.max(12, folderPt.x - 10) : Math.min(88, folderPt.x + 10);
+      const standY = Math.min(84, folderPt.y + 8);
+      const countryCities = [...(journalData.destinationsByCountry[country.id] ?? [])].sort(
+        (left, right) =>
+          left.destination.name.localeCompare(right.destination.name, "en", {
+            sensitivity: "base",
+            numeric: true,
+          })
+      );
+      const firstCityId = countryCities[0]?.destination.id;
+      const nextSel = resolveJournalSelection(journalData, {
+        country: country.id,
+        destination: firstCityId,
+        sort: "alphabetical",
+      });
+
+      walkToPoint({ x: standX, y: standY }, country.id, () => {
+        changeSelection(nextSel);
+        openTimeoutRef.current = window.setTimeout(() => {
+          window.scrollTo({ top: 0, behavior: "auto" });
+          setViewMode("country");
+        }, reducedMotion ? 0 : 220);
+      });
+    },
+    [changeSelection, folderPositions, journalData, reducedMotion, walkToPoint]
+  );
+
+  const handleGridBackgroundClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (viewMode !== "map") return;
+    if ((event.target as HTMLElement).closest(".rover-folder, .hud-bar")) return;
+    const rect = gridRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const x = Math.max(8, Math.min(92, ((event.clientX - rect.left) / rect.width) * 100));
+    const y = Math.max(24, Math.min(86, ((event.clientY - rect.top) / rect.height) * 100));
+    const pingId = ++dustCounterRef.current;
+    setClickPing({ id: pingId, x, y });
+    window.setTimeout(() => {
+      setClickPing((prev) => (prev?.id === pingId ? null : prev));
+    }, 650);
+    walkToPoint({ x, y }, null);
+  };
+
+  const activeCountry = countries.find((c) => c.id === countryId) ?? countries[0];
+  const walkingTargetCountry = countries.find((c) => c.id === walkingToCountryId);
+
+  const activeCountryCities = useMemo(() => {
+    if (!activeCountry) return [];
+    return [...(destinationsByCountry[activeCountry.id] ?? [])]
+      .sort((left, right) =>
+        left.destination.name.localeCompare(right.destination.name, "en", {
+          sensitivity: "base",
+          numeric: true,
+        })
+      )
+      .map((opt) => ({
+        key: opt.key,
+        id: opt.destination.id,
+        name: opt.destination.name,
+      }));
+  }, [activeCountry, destinationsByCountry]);
+
+  function handleBackToMap() {
+    window.scrollTo({ top: 0, behavior: "auto" });
     const url = new URL(window.location.href);
-    const selected = journalData.destinationsByCountry[next.countryId]?.find((option) => option.key === next.destinationKey);
-    url.searchParams.set("country", next.countryId);
-    if (selected) url.searchParams.set("destination", selected.destination.id);
-    else url.searchParams.delete("destination");
-    url.searchParams.set("sort", next.sort);
-    if (url.href !== window.location.href) window.history.pushState(null, "", url);
-    setSelection(next);
+    url.searchParams.delete("destination");
+    window.history.pushState(null, "", url);
+    setViewMode("map");
   }
-  const destinations = destinationsByCountry[countryId] ?? [];
-  const destination = destinations.find((option) => option.key === destinationKey) ?? destinations[0];
-  const sortedDestinations = destinationSort === "alphabetical"
-    ? [...destinations].sort((left, right) => left.destination.name.localeCompare(
-      right.destination.name, "en", { sensitivity: "base", numeric: true }
-    ))
-    : destinations;
+
+  const hudStatus = walkingTargetCountry
+    ? `WALKING TO ${walkingTargetCountry.name.toUpperCase()}…`
+    : isWalking
+      ? "WANDERING THE MAP…"
+      : "CLICK A COUNTRY FOLDER TO TRAVEL";
 
   return (
-    <div className="journal">
-      <header className="site-header">
-        <div className="header-inner">
-          <a className="wordmark" href={`${APP_BASE_PATH}/`} aria-label="Tabibito home">tabibito<span className="wordmark-dot" /></a>
-          <div className="travel-stats" aria-label="Travel totals">
-            <div className="stat"><span className="stat-value"><AnimatedCount value={totalCountries} /></span><span className="stat-label">Countries</span></div>
-            <span className="stat-divider" aria-hidden="true" />
-            <div className="stat"><span className="stat-value"><AnimatedCount value={totalDestinations} /></span><span className="stat-label">Destinations</span></div>
-          </div>
+    <div className="rover-app">
+      {/* Shared Fixed Colorful Pixel Scenery Background (Compressed WebP) */}
+      <div className="scenery-backdrop" aria-hidden="true">
+        <Image
+          src={`${APP_BASE_PATH}/pixel-journal/world-bg.webp`}
+          alt=""
+          fill
+          sizes="100vw"
+          priority
+          className="scenery-bg-img"
+        />
+        <div
+          className={`scenery-vignette${viewMode === "country" ? " is-gallery-mode" : ""}`}
+        />
+      </div>
+
+      {/* Top Warm HUD Bar */}
+      <header className="hud-bar">
+        <div className="hud-left">
+          <a
+            className="wordmark"
+            href={`${APP_BASE_PATH}/`}
+            aria-label="Tabibito home"
+            onClick={(event) => {
+              if (viewMode === "country") {
+                event.preventDefault();
+                handleBackToMap();
+              }
+            }}
+          >
+            tabibito
+            <span className="wordmark-dot" />
+          </a>
+        </div>
+
+        <div className="hud-stats" aria-label="Travel totals">
+          <span className="hud-stat">
+            <strong>
+              <AnimatedCount value={totalCountries} />
+            </strong>
+            <span>COUNTRIES</span>
+          </span>
+          <span className="hud-stat-sep" aria-hidden="true" />
+          <span className="hud-stat">
+            <strong>
+              <AnimatedCount value={totalDestinations} />
+            </strong>
+            <span>PLACES</span>
+          </span>
         </div>
       </header>
-      <main className="journal-main">
-        <section className="route-section" aria-label="Choose a destination">
-          <div className="route-filters">
-            <div className="filter-field">
-              <label htmlFor="country-selector">Country</label>
-              <div className="select-wrapper"><select id="country-selector" autoComplete="off" value={countryId} disabled={!selectionReady || !countries.length} onChange={(event) => changeSelection(resolveJournalSelection(journalData, { country: event.target.value, sort: destinationSort }))}>
-                {countries.map((country) => <option key={country.id} value={country.id}>{country.flag}　{country.name}</option>)}
-              </select><ChevronDown size={16} aria-hidden="true" /></div>
-            </div>
-            <div className="filter-field">
-              <label htmlFor="destination-selector">Destination<span>{destinations.length} places</span></label>
-              <div className="select-wrapper"><select id="destination-selector" autoComplete="off" value={destination?.key ?? ""} disabled={!selectionReady || !destinations.length} onChange={(event) => changeSelection({ ...selection, destinationKey: event.target.value })}>
-                {sortedDestinations.map((option) => <option key={option.key} value={option.key}>{option.destination.name}</option>)}
-              </select><ChevronDown size={16} aria-hidden="true" /></div>
-            </div>
-            <div className="filter-field sort-field">
-              <label htmlFor="destination-sort">Sort by</label>
-              <div className="select-wrapper">
-                <select id="destination-sort" autoComplete="off" value={destinationSort} disabled={!selectionReady} onChange={(event) => changeSelection({ ...selection, sort: event.target.value === "alphabetical" ? "alphabetical" : "date" })}>
-                  <option value="date">Date</option>
-                  <option value="alphabetical">Alphabetical</option>
-                </select>
-                <ChevronDown size={16} aria-hidden="true" />
+
+      <AnimatePresence mode="wait">
+        {viewMode === "map" ? (
+          <motion.main
+            key="world-map"
+            ref={gridRef}
+            className="rover-world"
+            onClick={handleGridBackgroundClick}
+            aria-label="Interactive travel map with country folders"
+            initial={reducedMotion ? false : { opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.98 }}
+            transition={{ duration: reducedMotion ? 0 : 0.25 }}
+          >
+            {routePath && routePath.length >= 2 && (
+              <svg
+                className="rover-route-svg"
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                aria-hidden="true"
+              >
+                <polyline
+                  className="rover-route-line"
+                  points={routePath.map((pt) => `${pt.x},${pt.y}`).join(" ")}
+                />
+              </svg>
+            )}
+
+            {clickPing && (
+              <span
+                key={clickPing.id}
+                className="grid-ping"
+                style={{ left: `${clickPing.x}%`, top: `${clickPing.y}%` }}
+                aria-hidden="true"
+              />
+            )}
+
+            {dustPuffs.map((puff) => (
+              <span
+                key={puff.id}
+                className="walker-dust"
+                style={{ left: `${puff.x}%`, top: `${puff.y}%` }}
+                aria-hidden="true"
+              />
+            ))}
+
+            {countries.map((country) => {
+              const pt = folderPositions[country.id] ?? { x: 50, y: 54 };
+              const count = destinationsByCountry[country.id]?.length ?? 0;
+              const artPath = COUNTRY_ARTWORK[country.id];
+              const isTarget = walkingToCountryId === country.id;
+              const isArrived = arrivedCountryId === country.id;
+
+              return (
+                <button
+                  key={country.id}
+                  type="button"
+                  className={`rover-folder${isTarget ? " is-target" : ""}${isArrived ? " is-arrived" : ""}`}
+                  style={{ left: `${pt.x}%`, top: `${pt.y}%` }}
+                  disabled={!selectionReady}
+                  onPointerEnter={() => prefetchCountryGallery(country.id, 3)}
+                  onFocus={() => prefetchCountryGallery(country.id, 3)}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    handleFolderClick(country);
+                  }}
+                  aria-label={`Walk to ${country.name} folder (${count} places)`}
+                >
+                  <span className="folder-reticle" aria-hidden="true">
+                    <i className="ret-tl" />
+                    <i className="ret-tr" />
+                    <i className="ret-bl" />
+                    <i className="ret-br" />
+                  </span>
+
+                  <span className="folder-3d" aria-hidden="true">
+                    <span className="folder-back">
+                      <span className="folder-tab">
+                        <span>{country.flag}</span>
+                        <span>{country.id}</span>
+                      </span>
+                    </span>
+
+                    <span className="folder-postcard">
+                      {artPath ? (
+                        <Image
+                          src={`${APP_BASE_PATH}${artPath}`}
+                          alt=""
+                          fill
+                          sizes="180px"
+                          decoding="async"
+                          className="folder-postcard-img"
+                        />
+                      ) : (
+                        <span className="folder-postcard-fallback">{country.flag}</span>
+                      )}
+                    </span>
+
+                    <span className="folder-front">
+                      <span className="folder-front-stripes" />
+                      <span className="folder-front-count">
+                        {count} {count === 1 ? "CITY" : "CITIES"}
+                      </span>
+                    </span>
+                  </span>
+
+                  <span className="folder-label">
+                    <strong>{country.name}</strong>
+                    <span>{count} places</span>
+                  </span>
+                </button>
+              );
+            })}
+
+            <div
+              ref={walkerElRef}
+              className={`walker-entity${isWalking ? " is-walking" : ""}${arrivedCountryId && !isWalking ? " is-arrived" : ""}`}
+              aria-hidden="true"
+            >
+              <span className="walker-shadow" />
+              <div
+                ref={spriteWrapRef}
+                className={`walker-sprite-wrap${facing === "left" ? " is-flipped" : ""}`}
+              >
+                <Image
+                  src={`${APP_BASE_PATH}/pixel-journal/${isWalking ? "backpacker-walk.gif" : "backpacker-idle.gif"}`}
+                  alt=""
+                  width={111}
+                  height={188}
+                  unoptimized
+                  priority
+                  className="walker-gif"
+                />
               </div>
+              <span className="walker-tag">YOU</span>
             </div>
-          </div>
-        </section>
-        {destination ? <DestinationJournal key={destination.key} destination={destination} /> : <div className="gallery-empty"><h2>The journey starts here</h2><p>Destinations will appear as the journal grows.</p></div>}
-      </main>
-      <footer className="site-footer"><span>tabibito</span><span className="footer-japanese" lang="ja">旅人</span></footer>
+
+            <div className="bottom-status-pill" aria-live="polite">
+              <span className={`hud-led${isWalking ? " is-moving" : ""}`} />
+              <span className="hud-status-text">{hudStatus}</span>
+            </div>
+          </motion.main>
+        ) : (
+          <main key={`country-deck-${activeCountry?.id ?? "none"}`} className="country-scene-main">
+            {activeCountry ? (
+              <CountryScrollDeck
+                key={activeCountry.id}
+                country={activeCountry}
+                allCountryCities={activeCountryCities}
+                initialDestinationKey={destinationKey}
+                onBack={handleBackToMap}
+                onActiveCityChange={handleActiveCityChange}
+              />
+            ) : (
+              <div className="gallery-empty">
+                <h3>The journey starts here</h3>
+                <p>Destinations will appear as the journal grows.</p>
+              </div>
+            )}
+          </main>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
